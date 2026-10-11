@@ -66,19 +66,7 @@ impl Drop for DatabaseInner {
 
         self.stop_signal.send();
 
-        let _ = self.worker_pool.rx.drain().count();
-
-        while self
-            .active_thread_counter
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-        {
-            let _ = self.worker_pool.sender.send(WorkerMessage::Close);
-            std::thread::sleep(std::time::Duration::from_micros(10));
-        }
-
-        // Drain again after threads are closed
-        let _ = self.worker_pool.rx.drain().count();
+        self.worker_pool.stop_workers(&self.active_thread_counter);
 
         // IMPORTANT: Break cyclic Arcs
         self.supervisor.flush_manager.clear();
