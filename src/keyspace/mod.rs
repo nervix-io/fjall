@@ -15,7 +15,7 @@ use crate::{
     flush::Task as FlushTask,
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
-    poison::PoisonSignal,
+    poison::{PoisonCause, PoisonSignal},
     stats::Stats,
     supervisor::Supervisor,
     worker_pool::WorkerMessage,
@@ -250,7 +250,7 @@ impl Keyspace {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.is_poisoned.poison();
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -258,12 +258,12 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
-        self.tree.clear().inspect_err(|_| {
-            self.is_poisoned.poison();
+        self.tree.clear().inspect_err(|e| {
+            self.is_poisoned.poison(&PoisonCause::Write(e));
         })?;
 
         self.supervisor.snapshot_tracker.publish(seqno);
@@ -934,8 +934,8 @@ impl Keyspace {
 
         journal_writer
             .write_raw(self.id, &key, &value, lsm_tree::ValueType::Value, seqno)
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -943,7 +943,7 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
@@ -1008,8 +1008,8 @@ impl Keyspace {
 
         journal_writer
             .write_raw(self.id, &key, &[], lsm_tree::ValueType::Tombstone, seqno)
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -1017,7 +1017,7 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
@@ -1100,8 +1100,8 @@ impl Keyspace {
                 lsm_tree::ValueType::WeakTombstone,
                 seqno,
             )
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -1111,7 +1111,7 @@ impl Keyspace {
                     log::error!(
                         "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}"
                     );
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 

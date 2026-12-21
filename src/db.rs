@@ -11,7 +11,7 @@ use crate::{
     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
-    poison::{PoisonDart, PoisonSignal},
+    poison::{PoisonCause, PoisonDart, PoisonSignal},
     recovery::{recover_keyspaces, recover_sealed_memtables},
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
@@ -344,7 +344,7 @@ impl Database {
             log::error!(
                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
             );
-            self.is_poisoned.poison();
+            self.is_poisoned.poison(&PoisonCause::Write(e));
         })?;
 
         Ok(())
@@ -623,6 +623,7 @@ impl Database {
 
         let active_thread_counter = Arc::<AtomicUsize>::default();
         let stats = Arc::<Stats>::default();
+        let is_poisoned = PoisonSignal::new(config.poison_listener.clone());
 
         // Construct (empty) database, then fill back with keyspace data
         let inner = DatabaseInner {
@@ -633,7 +634,7 @@ impl Database {
             config,
             stop_signal: lsm_tree::stop_signal::StopSignal::default(),
             active_thread_counter,
-            is_poisoned: PoisonSignal::default(),
+            is_poisoned,
             stats,
             lock_file,
         };
@@ -872,6 +873,7 @@ impl Database {
 
         let active_thread_counter = Arc::<AtomicUsize>::default();
         let stats = Arc::<Stats>::default();
+        let is_poisoned = PoisonSignal::new(config.poison_listener.clone());
 
         let inner = DatabaseInner {
             supervisor,
@@ -881,7 +883,7 @@ impl Database {
             config,
             stop_signal: lsm_tree::stop_signal::StopSignal::default(),
             active_thread_counter,
-            is_poisoned: PoisonSignal::default(),
+            is_poisoned,
             stats,
             lock_file,
         };

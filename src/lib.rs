@@ -153,6 +153,7 @@ pub use {
     iter::Iter,
     journal::{error::RecoveryError as JournalRecoveryError, writer::PersistMode},
     keyspace::{options::CreateOptions as KeyspaceCreateOptions, Keyspace},
+    poison::{PoisonCause, PoisonListener},
     readable::Readable,
     snapshot::Snapshot,
     version::FormatVersion,
