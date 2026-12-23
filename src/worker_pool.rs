@@ -3,8 +3,12 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::{
-    compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
-    stats::Stats, supervisor::Supervisor, Keyspace,
+    compaction::worker::run as run_compaction,
+    flush::worker::run as run_flush,
+    poison::{PoisonCause, PoisonDart},
+    stats::Stats,
+    supervisor::Supervisor,
+    Keyspace,
 };
 use lsm_tree::MemtableId;
 use std::{
@@ -104,7 +108,7 @@ impl WorkerPool {
                                 }
                                 Err(e) => {
                                     log::error!("Worker #{i} crashed: {e:?}");
-                                    poison_dart.poison();
+                                    poison_dart.poison(&PoisonCause::Worker(&e));
                                     return Err(e);
                                 }
                             }
@@ -116,6 +120,42 @@ impl WorkerPool {
         *self.thread_handles.lock().expect("lock is poisoned") = thread_handles;
 
         Ok(())
+    }
+
+    /// Asks every worker to leave and returns once none is left.
+    ///
+    /// A worker leaves when it takes a `Close`, but also when `worker_tick` fails,
+    /// and leaving that way takes nothing from the channel. So stopping never waits
+    /// on the channel: a blocking `send` into a full channel waits for a receiver
+    /// that may never come, and never gets back to see that the last worker has
+    /// left (#260).
+    pub(crate) fn stop_workers(&self, active_thread_counter: &AtomicUsize) {
+        // Whatever is queued will not run: the database is going away
+        self.discard_queued();
+
+        while active_thread_counter.load(Relaxed) > 0 {
+            if let Err(flume::TrySendError::Full(_)) = self.sender.try_send(WorkerMessage::Close) {
+                // A worker blocked in its own `send` needs room before it can take
+                // its `Close`, and nothing queued will run anymore
+                self.discard_queued();
+            }
+
+            std::thread::sleep(std::time::Duration::from_micros(10));
+        }
+
+        // Drain again after threads are closed
+        self.discard_queued();
+    }
+
+    /// Discards every queued message, including the messages of senders that are
+    /// blocked because the channel was full, which lets those senders return.
+    ///
+    /// `drain` takes a blocked sender's message only while the queue has room for
+    /// it, so draining a full queue leaves its blocked senders waiting; draining
+    /// the then empty queue once more takes their messages as well.
+    fn discard_queued(&self) {
+        let _ = self.rx.drain().count();
+        let _ = self.rx.drain().count();
     }
 }
 
@@ -384,6 +424,110 @@ mod tests {
         .join();
 
         assert!(outcome.is_err());
+        assert_eq!(counter.load(Relaxed), 0);
+    }
+
+    /// How long a test waits for stopping the workers to return. Stopping returns
+    /// within microseconds once the last worker has left; a stop that waits on
+    /// the channel never returns at all.
+    const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Stops the pool's workers on a thread of its own and reports when that returns.
+    fn stop_in_background(
+        pool: &Arc<WorkerPool>,
+        counter: &Arc<AtomicUsize>,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let (stopped, stopped_rx) = std::sync::mpsc::channel();
+        let pool = pool.clone();
+        let counter = counter.clone();
+
+        std::thread::spawn(move || {
+            pool.stop_workers(&counter);
+            stopped.send(()).ok();
+        });
+
+        stopped_rx
+    }
+
+    /// The last worker blocks in its own `send`, as worker #0 putting a compaction
+    /// back and a memtable rotation queueing its flush do, because the channel is
+    /// full. It sends more than the channel can hold, even after stopping discards
+    /// what was queued before it began, and then leaves by error without taking a
+    /// `Close`. Nothing else receives, so stopping has to make room for it and then
+    /// notice that it is gone.
+    #[test]
+    fn stopping_returns_when_the_last_worker_leaves_by_error_after_blocking_on_a_full_channel() {
+        let pool = Arc::new(WorkerPool::prepare());
+        let counter = Arc::new(AtomicUsize::new(1));
+        let capacity = pool
+            .sender
+            .capacity()
+            .expect("the worker channel is bounded");
+
+        let worker = std::thread::spawn({
+            let sender = pool.sender.clone();
+            let counter = counter.clone();
+
+            move || -> Result<(), ()> {
+                let _counter_guard = ActiveThreadGuard(counter);
+
+                for _ in 0..=2 * capacity {
+                    sender
+                        .send(WorkerMessage::Flush)
+                        .expect("the pool keeps the receiver");
+                }
+
+                Err(())
+            }
+        });
+
+        let stopped = stop_in_background(&pool, &counter);
+
+        stopped
+            .recv_timeout(STOP_DEADLINE)
+            .expect("stopping returns once the last worker has left");
+        assert!(worker.join().expect("the worker does not panic").is_err());
+        assert_eq!(counter.load(Relaxed), 0);
+    }
+
+    /// The last worker is busy while stopping fills the channel with `Close`
+    /// messages nobody takes, and then leaves by error, which takes no `Close`
+    /// either. It leaves only once stopping has had to deal with the full channel:
+    /// the queue is never emptied by anything but stopping, so it shrinking shows
+    /// that stopping went on past a full channel.
+    #[test]
+    fn stopping_returns_when_the_last_worker_leaves_by_error_after_the_channel_filled() {
+        let pool = Arc::new(WorkerPool::prepare());
+        let counter = Arc::new(AtomicUsize::new(1));
+        let counter_guard = ActiveThreadGuard(counter.clone());
+
+        let stopped = stop_in_background(&pool, &counter);
+
+        let deadline = std::time::Instant::now() + STOP_DEADLINE;
+        let mut previously_queued = 0;
+
+        loop {
+            let queued = pool.rx.len();
+
+            if queued < previously_queued {
+                break;
+            }
+
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stopping never went on past a full channel",
+            );
+
+            previously_queued = queued;
+            std::thread::yield_now();
+        }
+
+        // The worker leaves by error: it releases its slot without taking a `Close`
+        drop(counter_guard);
+
+        stopped
+            .recv_timeout(STOP_DEADLINE)
+            .expect("stopping returns once the last worker has left");
         assert_eq!(counter.load(Relaxed), 0);
     }
 }

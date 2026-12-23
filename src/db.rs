@@ -11,7 +11,7 @@ use crate::{
     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
-    poison::{PoisonDart, PoisonSignal},
+    poison::{PoisonCause, PoisonDart, PoisonSignal},
     recovery::{recover_keyspaces, recover_sealed_memtables},
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
@@ -66,19 +66,7 @@ impl Drop for DatabaseInner {
 
         self.stop_signal.send();
 
-        let _ = self.worker_pool.rx.drain().count();
-
-        while self
-            .active_thread_counter
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-        {
-            let _ = self.worker_pool.sender.send(WorkerMessage::Close);
-            std::thread::sleep(std::time::Duration::from_micros(10));
-        }
-
-        // Drain again after threads are closed
-        let _ = self.worker_pool.rx.drain().count();
+        self.worker_pool.stop_workers(&self.active_thread_counter);
 
         // IMPORTANT: Break cyclic Arcs
         self.supervisor.flush_manager.clear();
@@ -356,7 +344,7 @@ impl Database {
             log::error!(
                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
             );
-            self.is_poisoned.poison();
+            self.is_poisoned.poison(&PoisonCause::Write(e));
         })?;
 
         Ok(())
@@ -635,6 +623,7 @@ impl Database {
 
         let active_thread_counter = Arc::<AtomicUsize>::default();
         let stats = Arc::<Stats>::default();
+        let is_poisoned = PoisonSignal::new(config.poison_listener.clone());
 
         // Construct (empty) database, then fill back with keyspace data
         let inner = DatabaseInner {
@@ -645,7 +634,7 @@ impl Database {
             config,
             stop_signal: lsm_tree::stop_signal::StopSignal::default(),
             active_thread_counter,
-            is_poisoned: PoisonSignal::default(),
+            is_poisoned,
             stats,
             lock_file,
         };
@@ -884,6 +873,7 @@ impl Database {
 
         let active_thread_counter = Arc::<AtomicUsize>::default();
         let stats = Arc::<Stats>::default();
+        let is_poisoned = PoisonSignal::new(config.poison_listener.clone());
 
         let inner = DatabaseInner {
             supervisor,
@@ -893,7 +883,7 @@ impl Database {
             config,
             stop_signal: lsm_tree::stop_signal::StopSignal::default(),
             active_thread_counter,
-            is_poisoned: PoisonSignal::default(),
+            is_poisoned,
             stats,
             lock_file,
         };

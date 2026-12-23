@@ -15,7 +15,7 @@ use crate::{
     flush::Task as FlushTask,
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
-    poison::PoisonSignal,
+    poison::{PoisonCause, PoisonSignal},
     stats::Stats,
     supervisor::Supervisor,
     worker_pool::WorkerMessage,
@@ -250,7 +250,7 @@ impl Keyspace {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.is_poisoned.poison();
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -258,12 +258,12 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
-        self.tree.clear().inspect_err(|_| {
-            self.is_poisoned.poison();
+        self.tree.clear().inspect_err(|e| {
+            self.is_poisoned.poison(&PoisonCause::Write(e));
         })?;
 
         self.supervisor.snapshot_tracker.publish(seqno);
@@ -793,24 +793,45 @@ impl Keyspace {
         Ok(true)
     }
 
-    fn check_write_halt(&self) {
+    /// Holds the write back while L0 has too many runs.
+    ///
+    /// Only compactions shrink L0, and a poisoned database runs no more of them, so the halt
+    /// ends with [`Error::Poisoned`](crate::Error::Poisoned) once the database is poisoned.
+    fn check_write_halt(&self) -> crate::Result<()> {
         while self.tree.l0_run_count() >= 30 {
+            if self.is_poisoned.is_poisoned() {
+                return Err(crate::Error::Poisoned);
+            }
+
             std::thread::sleep(Duration::from_millis(10));
         }
+
+        Ok(())
     }
 
-    pub(crate) fn local_backpressure(&self) -> bool {
+    /// Holds the write back while background work catches up.
+    ///
+    /// Returns whether the write was held back. A poisoned database flushes and compacts no
+    /// more, so a write held back when the database is poisoned returns
+    /// [`Error::Poisoned`](crate::Error::Poisoned) instead of waiting forever. That write has
+    /// already reached the journal and the memtable, so whether it was persisted is uncertain,
+    /// as with every other write of a poisoned database.
+    pub(crate) fn local_backpressure(&self) -> crate::Result<bool> {
         let mut throttled = false;
 
         let l0_run_count = self.tree.l0_run_count();
 
         if l0_run_count >= 20 {
             perform_write_stall(l0_run_count);
-            self.check_write_halt();
+            self.check_write_halt()?;
             throttled = true;
         }
 
         while self.tree.sealed_memtable_count() >= 4 {
+            if self.is_poisoned.is_poisoned() {
+                return Err(crate::Error::Poisoned);
+            }
+
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
@@ -819,7 +840,7 @@ impl Keyspace {
             throttled = true;
         }
 
-        throttled
+        Ok(throttled)
     }
 
     pub(crate) fn request_rotation(&self) {
@@ -841,9 +862,9 @@ impl Keyspace {
         }
     }
 
-    fn maintenance(&self, memtable_size: u64) {
+    fn maintenance(&self, memtable_size: u64) -> crate::Result<()> {
         self.check_memtable_rotate(memtable_size);
-        self.local_backpressure();
+        self.local_backpressure().map(|_| ())
     }
 
     #[doc(hidden)]
@@ -934,8 +955,8 @@ impl Keyspace {
 
         journal_writer
             .write_raw(self.id, &key, &value, lsm_tree::ValueType::Value, seqno)
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -943,7 +964,7 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
@@ -954,7 +975,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }
@@ -1008,8 +1029,8 @@ impl Keyspace {
 
         journal_writer
             .write_raw(self.id, &key, &[], lsm_tree::ValueType::Tombstone, seqno)
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -1017,7 +1038,7 @@ impl Keyspace {
                 .persist(crate::PersistMode::Buffer)
                 .inspect_err(|e| {
                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
@@ -1028,7 +1049,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }
@@ -1100,8 +1121,8 @@ impl Keyspace {
                 lsm_tree::ValueType::WeakTombstone,
                 seqno,
             )
-            .inspect_err(|_| {
-                self.is_poisoned.poison();
+            .inspect_err(|e| {
+                self.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if !self.config.manual_journal_persist {
@@ -1111,7 +1132,7 @@ impl Keyspace {
                     log::error!(
                         "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}"
                     );
-                    self.is_poisoned.poison();
+                    self.is_poisoned.poison(&PoisonCause::Write(e));
                 })?;
         }
 
@@ -1122,7 +1143,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }

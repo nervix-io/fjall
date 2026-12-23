@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::path::absolute_path;
+use crate::{path::absolute_path, poison::PoisonListener};
 use lsm_tree::{Cache, CompressionType, DescriptorTable};
 use std::{
     path::{Path, PathBuf},
@@ -48,6 +48,9 @@ pub struct Config {
     // pub(crate) journal_recovery_mode: RecoveryMode,
     //
     pub(crate) compaction_filter_factory_assigner: Option<CompactionFilterAssigner>,
+
+    /// Learns that the database has been poisoned
+    pub(crate) poison_listener: Option<PoisonListener>,
 }
 
 const DEFAULT_CPU_CORES: usize = 4;
@@ -90,6 +93,8 @@ impl Config {
             cache: Arc::new(Cache::with_capacity_bytes(/* 32 MiB */ 32 * 1_024 * 1_024)),
 
             compaction_filter_factory_assigner: None,
+
+            poison_listener: None,
         }
     }
 }

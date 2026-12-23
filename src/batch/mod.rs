@@ -4,7 +4,7 @@
 
 pub mod item;
 
-use crate::{Database, Keyspace, PersistMode};
+use crate::{poison::PoisonCause, Database, Keyspace, PersistMode};
 use item::Item;
 use lsm_tree::{AbstractTree, UserKey, UserValue, ValueType};
 use std::collections::HashSet;
@@ -118,7 +118,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
 
         if let Some(mode) = self.durability {
@@ -126,7 +126,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison(&PoisonCause::Write(e));
             })?;
         }
 
@@ -177,7 +177,7 @@ impl WriteBatch {
         for keyspace in &keyspaces_with_possible_stall {
             let memtable_size = keyspace.tree.active_memtable().size();
             keyspace.check_memtable_rotate(memtable_size);
-            keyspace.local_backpressure();
+            keyspace.local_backpressure()?;
         }
 
         Ok(())

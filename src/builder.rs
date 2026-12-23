@@ -2,7 +2,10 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{db_config::CompactionFilterAssigner, tx::single_writer::Openable, Config};
+use crate::{
+    db_config::CompactionFilterAssigner, poison::PoisonListener, tx::single_writer::Openable,
+    Config,
+};
 use lsm_tree::{Cache, CompressionType, DescriptorTable};
 use std::{marker::PhantomData, path::Path, sync::Arc};
 
@@ -185,6 +188,37 @@ impl<O: Openable> Builder<O> {
     /// ```
     pub fn with_compaction_filter_factories(mut self, f: CompactionFilterAssigner) -> Self {
         self.inner.compaction_filter_factory_assigner = Some(f);
+        self
+    }
+
+    /// Installs a listener that learns when the database is poisoned.
+    ///
+    /// A database is poisoned by the first failure after which its durable state is uncertain:
+    /// a failed journal write or persist, or a failed or panicking background worker. Without a
+    /// listener, a failure in a background worker only shows when the next write, batch commit
+    /// or persist returns [`Error::Poisoned`](crate::Error::Poisoned).
+    ///
+    /// The listener is called once, right after the database is poisoned, by the thread that
+    /// poisoned it: a background worker, or the thread whose write failed, which may still hold
+    /// the journal lock. It must return promptly, must not panic and must not use the database.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use fjall::{Database, PoisonCause};
+    /// # use std::sync::Arc;
+    /// # let folder = tempfile::tempdir()?;
+    /// let db = Database::builder(&folder)
+    ///     .with_poison_listener(Arc::new(|cause: &PoisonCause<'_>| {
+    ///         eprintln!("the database stopped accepting writes: {cause}");
+    ///     }))
+    ///     .open()?;
+    /// #
+    /// # Ok::<_, fjall::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_poison_listener(mut self, listener: PoisonListener) -> Self {
+        self.inner.poison_listener = Some(listener);
         self
     }
 }
